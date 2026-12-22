@@ -1,0 +1,15 @@
+#!/bin/bash
+set -euo pipefail
+# Only Fedora 45 1.4 live media contains these KIWI staging paths.
+for e in /boot/loader/entries/*.conf; do
+  grep -q '^linux /root/var/lib/mock/f45-kiwi-.*/boot/' "$e" || continue
+  sed -Ei 's@^((linux|initrd) )/root/var/lib/mock/f45-kiwi-.*/boot/@\1/boot/@' "$e"
+  if ! grep -q '^version 0-rescue-' "$e"; then
+    mkdir -p /root/rld-install
+    mv "$e" /root/rld-install/
+  fi
+done
+k=$(ls /usr/lib/modules | sort -V | tail -1)
+test -s "/boot/loader/entries/fedora-$k.conf"
+grub2-editenv - set "saved_entry=fedora-$k"
+if grep -q "vendor_id.*AuthenticAMD" /proc/cpuinfo; then systemctl disable mcelog.service; fi

@@ -1,0 +1,92 @@
+#!/bin/bash
+# Only runs inside an isolated installer with one new blank virtual drive.
+set -euo pipefail
+exec >/dev/ttyS0 2>&1
+trap 'echo RLD-FAIL line $LINENO' ERR
+echo RLD-INSTALL-START
+[[ $(cat /sys/block/vda/serial) == RLD-NEW-DISK ]]
+[[ $(blockdev --getsize64 /dev/vda) == 68719476736 ]]
+[[ $(blkid -s LABEL -o value /dev/vdb) == RLDSEED ]]
+[[ -z $(wipefs -n --noheadings /dev/vda) ]]
+[[ $(findmnt -n -o FSTYPE /run/rootfsbase) == erofs ]]
+printf 'label: dos\nstart=2048, type=83, bootable\n' | sfdisk /dev/vda
+udevadm settle
+mkfs.ext4 -q -m1 -L RLDROOT /dev/vda1
+mkdir /target
+mount /dev/vda1 /target
+echo RLD-COPY
+cp -a /run/rootfsbase/. /target/
+echo RLD-COPIED
+for d in dev proc sys run; do mount --rbind "/$d" "/target/$d"; mount --make-rslave "/target/$d"; done
+install -m600 /mnt/admin.pub /target/root/rld.pub
+install -m600 /mnt/hash /target/root/rld.hash
+install -m700 /mnt/boot-fix /target/root/rld-boot-fix
+chroot /target /bin/bash -seu <<'INNER'
+set -o pipefail
+trap 'echo RLD-CHROOT-FAIL line $LINENO' ERR
+echo 'LABEL=RLDROOT / ext4 defaults 1 1' >/etc/fstab
+echo rld-f45 >/etc/hostname
+truncate -s 0 /etc/machine-id
+test -f /usr/share/zoneinfo/__RLD_TIMEZONE__
+ln -sfn /usr/share/zoneinfo/__RLD_TIMEZONE__ /etc/localtime
+echo LANG=en_US.UTF-8 > /etc/locale.conf
+echo KEYMAP=us > /etc/vconsole.conf
+ls -lah /boot /usr/lib/modules
+ls /etc/systemd/system/*wants/*live* || true
+ls /usr/lib/grub || true
+useradd -m -u 1000 -G wheel -s /bin/bash -c 'Desktop owner' __RLD_USER__
+echo "__RLD_USER__:$(cat /root/rld.hash)" | chpasswd -e
+rm -f /root/rld.hash
+install -d -m700 /root/.ssh
+install -m600 /root/rld.pub /root/.ssh/authorized_keys
+rm -f /root/rld.pub
+ssh-keygen -A
+echo RLD-HOSTKEY "$(cat /etc/ssh/ssh_host_ed25519_key.pub)"
+cat > /etc/ssh/sshd_config.d/10-rld.conf <<'SSH'
+PermitRootLogin prohibit-password
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+AllowUsers root
+DisableForwarding yes
+SSH
+for u in livesys.service livesys-late.service initial-setup.service; do systemctl mask "$u" || true; done
+systemctl enable sshd.service NetworkManager.service gdm.service
+systemctl set-default multi-user.target
+cat > /etc/gdm/custom.conf <<'GDM'
+[daemon]
+AutomaticLoginEnable=True
+AutomaticLogin=__RLD_USER__
+InitialSetupEnable=False
+GDM
+install -d -m700 -o __RLD_USER__ -g __RLD_USER__ /home/__RLD_USER__/.config
+touch /home/__RLD_USER__/.config/gnome-initial-setup-done
+chown __RLD_USER__:__RLD_USER__ /home/__RLD_USER__/.config/gnome-initial-setup-done
+k=$(ls /usr/lib/modules | sort -V | tail -1)
+test -s "/boot/vmlinuz-$k" || cp "/usr/lib/modules/$k/vmlinuz" "/boot/vmlinuz-$k"
+echo 'root=LABEL=RLDROOT ro console=tty0 console=ttyS0,115200 quiet' > /etc/kernel/cmdline
+echo RLD-DRACUT
+dracut --force --no-hostonly --omit 'dmsquash-live' --add-drivers 'virtio_blk virtio_pci ext4 virtiofs' "/boot/initramfs-$k.img" "$k"
+echo RLD-GRUB
+grub2-install --target=i386-pc /dev/vda
+mkdir -p /boot/loader/entries
+cat >/boot/loader/entries/fedora-"$k".conf <<ENTRY
+title Fedora Linux $k (Workstation)
+version $k
+linux /boot/vmlinuz-$k
+initrd /boot/initramfs-$k.img
+options $(cat /etc/kernel/cmdline)
+ENTRY
+cat >/etc/default/grub <<'GRUB'
+GRUB_TIMEOUT=1
+GRUB_DISTRIBUTOR="Fedora"
+GRUB_DEFAULT=saved
+GRUB_DISABLE_OS_PROBER=true
+GRUB_CMDLINE_LINUX="console=tty0 console=ttyS0,115200 quiet"
+GRUB_ENABLE_BLSCFG=true
+GRUB
+grub2-mkconfig -o /boot/grub2/grub.cfg
+/bin/bash /root/rld-boot-fix
+touch /.autorelabel
+INNER
+sync
+echo RLD-INSTALL-OK

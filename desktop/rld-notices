@@ -1,0 +1,242 @@
+#!/usr/bin/python3 -I
+"""Private notification history for one guest account. No network, no shell."""
+import argparse
+import datetime
+import html
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import sys
+import time
+import uuid
+
+LEVELS = ("low", "normal", "high", "critical")
+PAGE = 40
+
+
+def database():
+    os.umask(0o077)
+    state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+    folder = state / "rld-notices"
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    folder.chmod(0o700)
+    db = sqlite3.connect(folder / "inbox.sqlite3", timeout=5)
+    db.row_factory = sqlite3.Row
+    db.execute("PRAGMA secure_delete=ON")
+    db.execute("""CREATE TABLE IF NOT EXISTS notices(
+        id INTEGER PRIMARY KEY AUTOINCREMENT, event TEXT NOT NULL UNIQUE,
+        received INTEGER NOT NULL, source TEXT NOT NULL, title TEXT NOT NULL,
+        body TEXT NOT NULL, urgency TEXT NOT NULL, seen INTEGER NOT NULL DEFAULT 0,
+        archived INTEGER NOT NULL DEFAULT 0)""")
+    db.create_function("fold", 1, str.casefold)
+    return db
+
+
+def record(db, event):
+    # Plain text only, including in the GUI. Strip formatting from notifications
+    # that explicitly advertise markup. Never follow links or load inline media.
+    body = event["body"]
+    if event.get("markup"):
+        body = html.unescape(re.sub(r"</?(?:b|i|u|a|img)\b[^>]*>", "", body, flags=re.I))
+    if event["urgency"] not in LEVELS:
+        raise ValueError("Invalid urgency")
+    db.execute("""INSERT INTO notices(event,received,source,title,body,urgency)
+        VALUES(?,?,?,?,?,?)
+        ON CONFLICT(event) DO UPDATE SET received=excluded.received,
+        source=excluded.source,title=excluded.title,body=excluded.body,
+        urgency=excluded.urgency,seen=0,archived=0
+        WHERE (source,title,body,urgency) IS NOT
+              (excluded.source,excluded.title,excluded.body,excluded.urgency)""",
+        (event["key"], int(time.time()), event["source"], event["title"], body, event["urgency"]))
+
+
+def query(db, search="", view="inbox", limit=PAGE, offset=0):
+    where = {"inbox": "archived=0", "unread": "archived=0 AND seen=0",
+             "archive": "archived=1", "all": "1"}[view]
+    return db.execute(f"""SELECT id,received,source,title,body,urgency,seen,archived
+        FROM notices WHERE {where}
+        AND (?='' OR instr(fold(source||char(10)||title||char(10)||body), ?)>0)
+        ORDER BY received DESC,id DESC LIMIT ? OFFSET ?""",
+        (search, search.casefold(), limit, offset)).fetchall()
+
+
+def change(db, action, number):
+    operation = {"read": "UPDATE notices SET seen=1", "unread": "UPDATE notices SET seen=0",
+                 "archive": "UPDATE notices SET archived=1,seen=1",
+                 "restore": "UPDATE notices SET archived=0", "delete": "DELETE FROM notices"}[action]
+    with db:
+        return db.execute(operation + " WHERE id=?", (number,)).rowcount
+
+
+def stamp(row):
+    return datetime.datetime.fromtimestamp(row["received"]).strftime("%b %-d, %Y  %H:%M")
+
+
+def review(db):
+    import gi
+    gi.require_version("Gtk", "4.0")
+    from gi.repository import GLib, Gtk
+
+    class Inbox(Gtk.ApplicationWindow):
+        def __init__(self, app):
+            super().__init__(application=app, title="Notifications", default_width=730, default_height=690)
+            self.offset = 0
+            self.version = None
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10,
+                          margin_start=16, margin_end=16, margin_top=12, margin_bottom=12)
+            self.set_child(box)
+            bar = Gtk.Box(spacing=8)
+            self.view = Gtk.DropDown.new_from_strings(["Inbox", "Unread", "Archive", "All"])
+            self.search = Gtk.SearchEntry(placeholder_text="Search notifications", hexpand=True)
+            self.refresh = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text="Refresh")
+            for widget in (self.view, self.search, self.refresh):
+                bar.append(widget)
+            box.append(bar)
+            self.rows = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE, css_classes=["boxed-list"])
+            self.scroll = Gtk.ScrolledWindow(vexpand=True, child=self.rows,
+                                              hscrollbar_policy=Gtk.PolicyType.NEVER)
+            box.append(self.scroll)
+            footer = Gtk.Box(spacing=8)
+            box.append(footer)
+            self.status = Gtk.Label(xalign=0, hexpand=True, css_classes=["dim-label"])
+            self.prev = Gtk.Button(label="Newer")
+            self.next = Gtk.Button(label="Older")
+            for widget in (self.status, self.prev, self.next):
+                footer.append(widget)
+            self.prev.connect("clicked", lambda *_: self.load(self.offset - PAGE))
+            self.next.connect("clicked", lambda *_: self.load(self.offset + PAGE))
+            self.search.connect("search-changed", lambda *_: self.load())
+            self.view.connect("notify::selected", lambda *_: self.load())
+            self.refresh.connect("clicked", lambda *_: self.load())
+            self.timer = GLib.timeout_add_seconds(3, self.updated)
+            self.connect("close-request", self.closed)
+
+        def closed(self, *_):
+            GLib.source_remove(self.timer)
+            return False
+
+        def updated(self):
+            # Do not move the reader's scroll position while they're reviewing.
+            if self.version != db.execute("PRAGMA data_version").fetchone()[0]:
+                self.status.set_text("History changed. Refresh to review.")
+                self.refresh.add_css_class("suggested-action")
+            return True
+
+        def load(self, offset=0, keep=False):
+            self.version = db.execute("PRAGMA data_version").fetchone()[0]
+            self.refresh.remove_css_class("suggested-action")
+            mode = ("inbox", "unread", "archive", "all")[self.view.get_selected()]
+            term = self.search.get_text().strip()
+            data = query(db, term, mode, PAGE + 1, offset)
+            if not data and offset:
+                self.load(offset - PAGE)
+                return
+            self.offset = offset
+            self.rows.remove_all()
+            for row in data[:PAGE]:
+                self.rows.append(self.card(row))
+            self.prev.set_sensitive(offset > 0)
+            self.next.set_sensitive(len(data) > PAGE)
+            if data:
+                count = min(PAGE, len(data))
+                self.status.set_text(f"Showing {offset + 1}–{offset + count}")
+            else:
+                self.status.set_text("No matching notifications" if term else "No notifications here yet")
+            if not keep:
+                self.scroll.get_vadjustment().set_value(0)
+
+        def act(self, action, row):
+            change(db, action, row["id"])
+            self.load(self.offset, True)
+
+        def card(self, row):
+            card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5,
+                           margin_top=12, margin_bottom=12, margin_start=14, margin_end=14)
+            top = Gtk.Box(spacing=8)
+            card.append(top)
+            source = Gtk.Label(label=row["source"], hexpand=True, xalign=0,
+                               wrap=True, wrap_mode=2, css_classes=["caption"])
+            top.append(source)
+            if row["urgency"] in ("high", "critical"):
+                top.append(Gtk.Label(label=row["urgency"].upper(), css_classes=["warning", "caption"]))
+            top.append(Gtk.Label(label=stamp(row), css_classes=["dim-label", "caption"]))
+            title = Gtk.Label(label=row["title"], xalign=0, wrap=True, wrap_mode=2, selectable=True)
+            if not row["seen"]:
+                title.add_css_class("heading")
+            card.append(title)
+            if row["body"]:
+                card.append(Gtk.Label(label=row["body"], xalign=0, wrap=True,
+                                      wrap_mode=2, selectable=True))
+            tools = Gtk.Box(spacing=4, halign=Gtk.Align.END)
+            card.append(tools)
+            if row["archived"]:
+                actions = [("restore", "Restore to inbox")]
+            else:
+                actions = [("unread", "Mark unread") if row["seen"] else ("read", "Mark read"),
+                           ("archive", "Archive")]
+            for action, label in actions:
+                button = Gtk.Button(label=label, css_classes=["flat"])
+                button.connect("clicked", lambda _, a=action: self.act(a, row))
+                tools.append(button)
+            return card
+
+    def activate(app):
+        window = app.get_active_window() or Inbox(app)
+        window.load()
+        window.present()
+
+    app = Gtk.Application(application_id="dev.rld.Notices")
+    app.connect("activate", activate)
+    return app.run([sys.argv[0]])
+
+
+def main():
+    options = argparse.ArgumentParser(description=__doc__)
+    commands = options.add_subparsers(dest="command")
+    add = commands.add_parser("add", help="Store a notice. Body comes from stdin.")
+    add.add_argument("--source", default="Scripts")
+    add.add_argument("--title", required=True)
+    add.add_argument("--urgency", choices=LEVELS, default="normal")
+    listing = commands.add_parser("list", help="Review stored notifications")
+    listing.add_argument("--search", default="")
+    listing.add_argument("--view", choices=["inbox", "unread", "archive", "all"], default="inbox")
+    listing.add_argument("--limit", type=int, default=PAGE)
+    listing.add_argument("--offset", type=int, default=0)
+    listing.add_argument("--json", action="store_true")
+    for name in ("read", "unread", "archive", "restore", "delete"):
+        commands.add_parser(name).add_argument("id", type=int)
+    if sys.argv[1:] == ["_ingest"]:
+        with database() as db:
+            for event in json.load(sys.stdin):
+                record(db, event)
+        return 0
+    args = options.parse_args()
+    db = database()
+    if args.command == "add":
+        with db:
+            record(db, dict(vars(args), key=uuid.uuid4().hex,
+                            body="" if sys.stdin.isatty() else sys.stdin.read().rstrip("\n")))
+    elif args.command == "list":
+        rows = query(db, args.search, args.view, args.limit, args.offset)
+        if args.json:
+            print(json.dumps([dict(r) for r in rows]))
+        else:
+            for row in rows:
+                # Escape control sequences from untrusted apps in terminal output.
+                print(f"{row['id']:5} {stamp(row)} {' ' if row['seen'] else '*'} "
+                      f"{row['source']!r}  {row['title']!r}  {row['body']!r}")
+    elif args.command:
+        if not change(db, args.command, args.id):
+            options.error("Notification ID not found")
+    else:
+        return review(db)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (sqlite3.Error, OSError, ValueError, KeyError, TypeError):
+        sys.exit("Could not read or save notification history")

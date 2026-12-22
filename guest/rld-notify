@@ -1,0 +1,53 @@
+#!/usr/bin/python3 -I
+"""Send an explicit push request. All ordinary desktop notifications stay local."""
+import argparse, fcntl, json, os, select, subprocess, sys, time
+from pathlib import Path
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--title", required=True)
+    p.add_argument("--message", required=True)
+    p.add_argument("--source", default="guest")
+    p.add_argument("--key", default="")
+    p.add_argument("--essential", action="store_true")
+    p.add_argument("--reason", default="")
+    a=p.parse_args()
+    if a.essential and not a.reason.strip():
+        p.error("An essential push needs an explicit --reason.")
+    data=(json.dumps(vars(a),ensure_ascii=False)+"\n").encode()
+    if len(data)>8192: p.error("Request too large")
+    os.umask(0o077)
+    lockdir=Path.home()/".local/state/rld"
+    lockdir.mkdir(mode=0o700,parents=True,exist_ok=True)
+    with (lockdir/"push.lock").open("a") as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX)
+        fd=os.open('/dev/virtio-ports/dev.rld.notify',os.O_RDWR|os.O_NONBLOCK)
+        try:
+            if os.write(fd,data)!=len(data): raise OSError("Incomplete write")
+            reply=b""
+            stop=time.monotonic()+8
+            while not reply.endswith(b"\n"):
+                if len(reply)>8192 or not select.select([fd],[],[],max(0,stop-time.monotonic()))[0]:
+                    raise TimeoutError("No receipt")
+                part=os.read(fd,8192)
+                if not part: raise OSError("Broker disconnected")
+                reply+=part
+            result=json.loads(reply)
+        finally:
+            os.close(fd)
+    print(json.dumps(result,sort_keys=True))
+    if not result.get("ok"): return 69
+    if result.get("status")=="duplicate":
+        return 69 if result.get("state") in ("unknown","configuration_error","failed","rejected") else 0
+    label="Simulation" if result.get("dry_run") else "Pushover"
+    detail=result["status"].replace("_"," ")+(" until "+result["deferred_until"] if "deferred_until" in result else "")
+    # Keep the local copy searchable without putting the body into process arguments.
+    done=subprocess.run(["/usr/local/bin/rld-notices","add","--source",a.source,
+        "--title",label+" · "+a.title,"--urgency","high" if a.essential else "normal"],
+        text=True,input=a.message+"\n"+detail+" · Request "+result["id"]+" · Check the host queue for delivery status.")
+    if done.returncode: print("Broker accepted the request but inbox receipt failed.",file=sys.stderr)
+    return 0
+if __name__=='__main__':
+    try: sys.exit(main())
+    except (OSError,ValueError,KeyError):
+        sys.exit("Push unconfirmed. Check the host queue before retrying.")

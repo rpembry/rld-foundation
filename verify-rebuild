@@ -1,0 +1,46 @@
+#!/bin/bash
+# A separate boot and provisioning run. No outgoing guest network or real sender.
+set -euo pipefail
+cd "$(dirname "$(realpath "$0")")"
+umask 077
+source media/baseline
+export RLD_DATA=${1:?freshly built disposable disk directory}
+export RLD_PORT=45223 RLD_RESTRICT=1
+[[ $(realpath "$RLD_DATA") != $(realpath "$HOME/.local/share/rld") ]]
+test -f "$RLD_DATA/workstation.qcow2"
+XDG_RUNTIME_DIR=$(mktemp -d "$XDG_RUNTIME_DIR/rebuild.XXXXXX")
+export XDG_RUNTIME_DIR
+mkdir -p "$XDG_RUNTIME_DIR/rld" "$RLD_DATA/mock-host"
+host/export >"$RLD_DATA/export.log" 2>&1 &
+fs=$!
+HOME="$RLD_DATA/mock-host" /usr/bin/python3 -IB notify/notify.py serve --dry-run >"$RLD_DATA/mock.log" 2>&1 &
+broker=$!
+cleanup() {
+  if [[ -n ${pid:-} ]] && kill -0 "$pid" 2>/dev/null; then
+    host/ssh systemctl poweroff 2>/dev/null || kill "$pid" 2>/dev/null || true
+    wait "$pid" || true
+  fi
+  kill "$fs" "$broker" 2>/dev/null || true
+}
+trap cleanup EXIT
+host/start > "$RLD_DATA/qemu.log" 2>&1 &
+pid=$!
+for _ in {1..100}; do
+  kill -0 "$pid" || { tail "$RLD_DATA/qemu.log"; exit 1; }
+  if host/ssh 'test "$(hostname)" = rld-f45' 2>/dev/null; then break; fi
+  sleep 2
+done
+./provision
+for _ in {1..45}; do
+ if host/ssh 'rld-owner gnome-extensions info notices@rld.local 2>/dev/null | grep -q ACTIVE'; then break; fi
+ sleep 2
+done
+host/ssh 'rld-owner rld-script build' | tee "$RLD_DATA/runtime.log"
+grep -qF "$RUNTIME" "$RLD_DATA/runtime.log"
+host/ssh 'bash /opt/rld/guest/check' | tee "$RLD_DATA/check.log"
+grep -qF "$PACKAGES" "$RLD_DATA/check.log"
+grep -qF "'dry_run': True" "$RLD_DATA/check.log"
+host/ssh 'set -e; bash /opt/rld/guest/welcome; rld-owner rld-script run demo; systemctl poweroff'
+wait "$pid"
+pid=
+echo 'Independent installation matched both baseline hashes.'

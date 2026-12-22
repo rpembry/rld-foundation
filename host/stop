@@ -1,0 +1,10 @@
+#!/bin/bash
+# For systemd shutdown. Do not cut power if SSH is slow.
+set -u
+[[ -n ${MAINPID:-} ]] || exit 0
+"$(dirname "$0")/ssh" systemctl poweroff || true
+for _ in {1..130}; do
+  kill -0 "$MAINPID" 2>/dev/null || exit 0
+  sleep 1
+done
+exit 1

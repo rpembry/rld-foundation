@@ -1,0 +1,48 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+if [[ -n ${1:-} ]]; then iso_path=$(realpath "$1"); fi
+cd "$(dirname "$(realpath "$0")")"
+[ "$(id -u)" = 1000 ] || { echo "Run as the desktop owner (UID 1000)"; exit 1; }
+base=${RLD_DATA:-$HOME/.local/share/rld}
+mkdir -p "$base"/{install,keys}
+base=$(realpath "$base")
+src=$PWD
+media=$src/media
+name=Fedora-Workstation-Live-45-1.4.x86_64.iso
+iso=$base/install/$name
+if [[ ! -e $iso ]]; then
+ if [[ -n ${1:-} ]]; then cp --reflink=auto "$iso_path" "$iso"; else
+  curl --fail --location --retry 2 -o "$iso.download" "https://dl.fedoraproject.org/pub/fedora/linux/releases/45/Workstation/x86_64/iso/$name"
+  mv "$iso.download" "$iso"
+ fi
+fi
+sig=$media/Fedora-Workstation-45-1.4-x86_64-CHECKSUM
+key=/usr/share/distribution-gpg-keys/fedora/RPM-GPG-KEY-fedora-45-primary
+[[ -s $key ]] || { echo 'Install distribution-gpg-keys on the host.' >&2; exit 1; }
+gpg --batch --yes --dearmor --output "$base/install/fedora45.gpg" "$key"
+gpgv --keyring "$base/install/fedora45.gpg" --status-fd=1 "$sig" | grep -F 'VALIDSIG 4F50A6114CD5C6976A7F1179655A4B02F577861E '
+cd "$base/install"
+grep '^SHA256 (' "$sig" | sha256sum --check --strict
+[[ ! -e "$base/workstation.qcow2" ]] || { echo 'Existing system preserved. Use a fresh RLD_DATA directory.'; exit 1; }
+isoinfo -i "$iso" -R -x /boot/x86_64/loader/linux > kernel
+isoinfo -i "$iso" -R -x /boot/x86_64/loader/initrd > initrd
+test -s kernel && test -s initrd || exit 1
+if [[ ! -f $base/keys/admin ]]; then ssh-keygen -q -t ed25519 -N '' -C rld-admin -f "$base/keys/admin"; fi
+mkdir -p seed
+cp "$base/keys/admin.pub" seed/admin.pub
+if [[ ! -e $base/keys/login ]]; then openssl rand -base64 24 > "$base/keys/login"; fi
+openssl passwd -6 -stdin < "$base/keys/login" > seed/hash
+"$src/guest/render-install" > seed/install
+cp "$src/guest/boot-fix" seed/boot-fix
+genisoimage -quiet -r -J -V RLDSEED -o seed.iso seed
+disk=$(mktemp --suffix=.qcow2 "$base/install/new-XXXXXXXX")
+qemu-img create -f qcow2 "$disk" 64G
+log=$disk.log
+echo "Installer console: $log"
+qemu-system-x86_64 -name rld-installer -no-reboot -machine q35,accel=kvm -cpu host -smp 4 -m 5G -display none -nic none -monitor none -serial file:"$log" -kernel kernel -initrd initrd -append 'root=live:CDLABEL=Fedora-WS-Live-45 rd.live.image console=ttyS0,115200 systemd.run="/usr/bin/mount -t iso9660 -o ro /dev/vdb /mnt" systemd.run="/usr/bin/bash /mnt/install" systemd.run_success_action=poweroff systemd.run_failure_action=poweroff' -drive file="$iso",format=raw,media=cdrom,readonly=on -drive if=none,id=root,file="$disk",format=qcow2,discard=unmap -device virtio-blk-pci,drive=root,serial=RLD-NEW-DISK -drive if=virtio,format=raw,file=seed.iso,readonly=on
+grep -aq "^RLD-INSTALL-OK" "$log" || { grep -aE "^RLD-|error:|not found|cannot" "$log" | tail -20; exit 1; }
+LC_ALL=C awk '/^RLD-HOSTKEY ssh-ed25519 /{print "rld-f45",$2,$3}' "$log" > "$base/keys/known_hosts"
+test -s "$base/keys/known_hosts"
+mv -n "$disk" "$base/workstation.qcow2"
+echo "Created $base/workstation.qcow2"

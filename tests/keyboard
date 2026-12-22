@@ -1,0 +1,32 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$(realpath "$0")")/.."
+umask 077
+home=$(mktemp -d "/tmp/rld-input-test.XXXXXX")
+trap 'rm -rf -- "$home"' EXIT
+mkdir -m700 "$home/run" "$home/run/rld"
+viewer="$home/viewer"
+as --32 -o "$home/fixture.o" tests/fixture.S
+ld -m elf_i386 -Ttext 0x7c00 --oformat binary -o "$home/fixture.img" "$home/fixture.o"
+python3 -IB tests/simulate.py "$viewer"
+chmod 700 "$viewer"
+env -i TMPDIR="$home" HOME="$home" XDG_RUNTIME_DIR="$home/run" XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=GNOME PATH=/usr/bin LANG=C.UTF-8 GSETTINGS_BACKEND=memory WAYLAND_DISPLAY=rld-test LIBGL_ALWAYS_SOFTWARE=1 GSK_RENDERER=cairo GTK_A11Y=none dbus-run-session -- bash -seuo pipefail -- "$viewer" <<'SESSION'
+export DBUS_SYSTEM_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS"
+gnome-shell --headless --no-x11 --wayland-display=rld-test --virtual-monitor=1200x800 --virtual-monitor=1920x1080 >"$HOME/shell.log" 2>&1 &
+pid=$!
+qemu-system-x86_64 -machine q35,accel=tcg -m 96M -boot c -drive file=$HOME/fixture.img,format=raw,if=ide,snapshot=on -display none -nic none -monitor none -serial none -vga none -device virtio-vga,max_outputs=1 -device qemu-xhci -device usb-tablet -debugcon file:"$HOME/result" -spice unix=on,addr="$XDG_RUNTIME_DIR/rld/spice.sock",disable-ticketing=on,disable-copy-paste=on >"$HOME/boot.log" 2>&1 &
+qpid=$!
+trap 'kill "$pid" "$qpid" 2>/dev/null || true; wait "$pid" "$qpid" 2>/dev/null || true' EXIT
+for i in {1..65}; do [[ -S $XDG_RUNTIME_DIR/rld-test ]] && grep -qs R "$HOME/result" && break; sleep .12; done
+if ! grep -q R "$HOME/result"; then tail "$HOME/boot.log"; echo 'test guest unavailable'; exit 1; fi
+sleep .75
+timeout 15 "$1" >"$HOME/view.log" 2>&1 &
+vid=$!
+sleep 2
+grep -E 'Monitor |SPICE opened' "$HOME/view.log"
+sleep 3
+sleep .3
+gapplication action dev.rld.Viewer leave
+wait "$vid"
+if grep -q P "$HOME/result"; then echo 'PASS short taps, adjacent repeats, Shift, punctuation and pause'; else cat "$HOME/result"; exit 3; fi
+SESSION

@@ -1,0 +1,4 @@
+#!/bin/bash
+set -euo pipefail
+dir=${RLD_DATA:-$HOME/.local/share/rld}/keys
+exec /usr/bin/ssh -F /dev/null -i "$dir/admin" -o IdentitiesOnly=yes -o BatchMode=yes -o HostKeyAlias=rld-f45 -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$dir/known_hosts" -o ConnectTimeout=4 -o LogLevel=ERROR -o ServerAliveInterval=10 -o ServerAliveCountMax=3 -p "${RLD_PORT:-45222}" root@127.0.0.1 "$@"

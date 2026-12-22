@@ -1,0 +1,31 @@
+#!/bin/bash
+set -euo pipefail
+test "$(hostname)" = rld-f45
+test "$(getenforce)" = Enforcing
+systemctl is-active --quiet graphical.target
+echo "Fedora $(rpm -E '%fedora') · $(uname -r) · SELinux enforcing"
+findmnt -no SOURCE,FSTYPE,OPTIONS /mnt/host | grep -E '^sfhome +virtiofs +ro,nosuid,nodev,noexec'
+test ! -e /mnt/host/.config
+test ! -e /mnt/host/.ssh
+test "$(stat -Lc '%u:%a' /dev/virtio-ports/dev.rld.notify)" = '1000:600'
+rld-owner gnome-extensions info notices@rld.local | grep -F 'State: ACTIVE'
+test "$(rld-owner gsettings get org.gnome.desktop.notifications show-banners)" = false
+rld-owner podman image exists localhost/rld-scripts:1
+rld-owner rld-script run demo --dry-run
+rld-owner rld-notices list --limit 1 --json >/dev/null
+rld-owner python3 -I - <<'HEALTH'
+import json, os, select
+port=os.open('/dev/virtio-ports/dev.rld.notify', os.O_RDWR|os.O_NONBLOCK)
+try:
+    os.write(port,b'{"action":"health"}\n')
+    if not select.select([port], [], [], 6)[0]:
+        raise RuntimeError('Broker timed out')
+    reply=json.loads(os.read(port, 1024))
+    if not reply.get("ok"): raise RuntimeError('No broker')
+    print('Pushover broker', reply)
+finally:
+    os.close(port)
+HEALTH
+while read -r path; do test -s "$path"; done < <(awk '/^(linux|initrd) /{print $2}' /boot/loader/entries/*.conf)
+echo 'Boot files, notification inbox, host channel and container preview passed.'
+rpm -qa --qf '%{NEVRA}\n' | LC_ALL=C sort | sha256sum

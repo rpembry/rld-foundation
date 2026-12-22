@@ -1,0 +1,8 @@
+{
+    "uuid": "notices@rld.local",
+    "name": "Notification history",
+    "description": "Keep notifications in a local inbox for later review.",
+    "shell-version": ["51"],
+    "session-modes": ["user", "unlock-dialog"],
+    "version": 1
+}

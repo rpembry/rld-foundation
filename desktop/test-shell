@@ -1,0 +1,99 @@
+#!/bin/bash
+# Isolated GNOME 51, session bus, temporary configuration, software graphics.
+set -euo pipefail
+cd "$(dirname "$(realpath "$0")")"
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+mkdir -m700 "$work/run"
+env -i HOME="$work" XDG_RUNTIME_DIR="$work/run" XDG_SESSION_TYPE=wayland \
+        XDG_CURRENT_DESKTOP=GNOME PATH=/usr/bin LANG=C.UTF-8 GSETTINGS_BACKEND=keyfile \
+        WAYLAND_DISPLAY=rld-test LIBGL_ALWAYS_SOFTWARE=1 GSK_RENDERER=cairo \
+        GTK_A11Y=none dbus-run-session -- bash -seuo pipefail <<'SESSION'
+export DBUS_SYSTEM_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS"
+extension="$HOME/.local/share/gnome-shell/extensions/notices@rld.local"
+mkdir -p "$extension"
+cp metadata.json "$extension/"
+sed "s|/usr/local/bin/rld-notices|$PWD/rld-notices|" extension.js > "$extension/extension.js"
+gsettings set org.gnome.shell enabled-extensions "['notices@rld.local']"
+gsettings set org.gnome.desktop.notifications show-banners false
+gnome-shell --headless --no-x11 --wayland-display=rld-test --virtual-monitor=1280x760 >"$HOME/shell.log" 2>&1 &
+shell_pid=$!
+trap 'kill "$shell_pid" 2>/dev/null || true; wait "$shell_pid" 2>/dev/null || true' EXIT
+for i in {1..60}; do
+    if gnome-extensions info notices@rld.local 2>/dev/null | grep -q ACTIVE; then break; fi
+    kill -0 "$shell_pid" || break
+    sleep 0.2
+done
+gnome-extensions info notices@rld.local | grep ACTIVE || { tail -50 "$HOME/shell.log"; exit 1; }
+notify-send -a Fixture 'Review test' 'Hello'
+# Exercise the same sender updating one in-place notification, then a burst
+# longer than the Shell per-source display limit.
+python3 - <<'NOTIFY'
+from gi.repository import Gio, GLib
+bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+
+def send(title, previous=0):
+    return bus.call_sync('org.freedesktop.Notifications', '/org/freedesktop/Notifications',
+        'org.freedesktop.Notifications', 'Notify',
+        GLib.Variant('(susssasa{sv}i)', ('Fixture', previous, '', title, '', [], {}, -1)),
+        None, Gio.DBusCallFlags.NONE, 5000).unpack()[0]
+
+previous = send('Progress 1')
+assert send('Progress 2', previous) == previous
+for i in range(8):
+    send(f'Burst {i}')
+NOTIFY
+notify-send -t 1500 -a Fixture -e 'Temporary title' 'Private body'
+sleep 2
+./rld-notices list --json | python3 -c '
+import sys,json
+items=json.load(sys.stdin)
+assert any(i["title"]=="Review test" and i["body"]=="Hello" for i in items), items
+assert any(i["title"]=="Transient notification" and i["body"]=="" for i in items), items
+assert "Private body" not in str(items)
+assert [i["title"] for i in items if i["title"].startswith("Progress")] == ["Progress 2"], items
+assert len([i for i in items if i["title"].startswith("Burst")]) == 8, items
+' || { tail -50 "$HOME/shell.log"; exit 1; }
+./rld-notices >"$HOME/app.log" 2>&1 &
+app_pid=$!
+sleep 2
+kill -0 "$app_pid" && ! grep -Eq 'Traceback|CRITICAL|TypeError' "$HOME/app.log" || { cat "$HOME/app.log"; exit 1; }
+gdbus introspect --session --dest dev.rld.Notices --object-path /dev/rld/Notices | grep -q org.gtk.Application
+kill "$app_pid"
+wait "$app_pid" || true
+python3 - <<'UI'
+from gi.repository import Gio, GLib
+import runpy
+import os
+
+rld = runpy.run_path('./rld-notices', run_name='rld_notices')
+db = rld['database']()
+
+def check():
+    try:
+        win = Gio.Application.get_default().get_active_window()
+        assert win.is_visible()
+        win.search.set_text('Review TEST')
+        win.load()
+        one = win.rows.get_row_at_index(0)
+        assert one is not None and win.rows.get_row_at_index(1) is None
+        buttons = one.get_child().get_last_child()
+        buttons.get_first_child().emit('clicked')
+        assert rld['query'](db, 'Review test')[0]['seen']
+        win.rows.get_row_at_index(0).get_child().get_last_child().get_last_child().emit('clicked')
+        assert not rld['query'](db, 'Review test')
+        win.view.set_selected(2)
+        win.rows.get_row_at_index(0).get_child().get_last_child().get_first_child().emit('clicked')
+        assert rld['query'](db, 'Review test')
+        win.close()
+        return False
+    except Exception:
+        import traceback
+        traceback.print_exc()
+        os._exit(1)
+
+GLib.timeout_add(500, check)
+assert rld['review'](db) == 0
+UI
+echo 'PASS GNOME 51, native notifications, updates, bursts, transient redaction, GTK review controls'
+SESSION

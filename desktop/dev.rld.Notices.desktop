@@ -1,0 +1,11 @@
+[Desktop Entry]
+Name=Notifications
+GenericName=Notification History
+Comment=Search and review saved notifications
+Keywords=Notices;Inbox;Archive;History;Alerts;Messages;
+Type=Application
+Icon=preferences-system-notifications-symbolic
+Exec=/usr/local/bin/rld-notices
+Categories=Utility;GTK;
+Terminal=false
+StartupNotify=true

@@ -1,0 +1,12 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$(realpath "$0")")"
+# Never copy arbitrary working files, browser state or secrets from a checkout.
+files=(desktop/{README.md,dev.rld.Notices.desktop,extension.js,install.sh,metadata.json,rld-notices}
+       lib/{Dockerfile,README.md,install.sh,runner.py,rld.py,runtime.py}
+       lib/examples/{capacity.json,capacity.py,demo.py}
+       guest/{as-owner,check,rld-notify,setup,welcome})
+for f in "${files[@]}"; do
+  [[ -f $f && "$(realpath "$f")" == "$PWD/$f" ]] || { echo "Missing or linked payload: $f" >&2; exit 1; }
+done
+tar --no-recursion -cf - "${files[@]}" | host/ssh 'set -eu; test "$(hostname)" = rld-f45; mkdir -p /opt/rld; tar --no-same-owner -C /opt/rld -xf -; chown -R root:root /opt/rld; chmod -R u+rwX,go+rX,go-w /opt/rld; bash /opt/rld/guest/setup'

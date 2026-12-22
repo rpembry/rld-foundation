@@ -1,0 +1,25 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+r=$XDG_RUNTIME_DIR/rld
+data=${RLD_DATA:-$HOME/.local/share/rld}
+mkdir -p "$r"
+test -f "$data/workstation.qcow2"
+for _ in {1..75}; do
+  [[ -S $r/fs/home.sock && -S $r/notify.sock ]] && break
+  sleep .1
+done
+exec qemu-system-x86_64 -name "RLD Workstation" -machine q35,accel=kvm,memory-backend=mem \
+ -object memory-backend-memfd,id=mem,size=6G,share=on -cpu host -smp 4 -m 6G -rtc base=utc \
+ -drive file="$data/workstation.qcow2",format=qcow2,if=virtio,discard=unmap,detect-zeroes=unmap \
+ -boot order=c -serial file:"$data/console.log" -monitor none -qmp unix:"$r/qmp.sock",server=on,wait=off \
+ -nic "user,${RLD_RESTRICT:+restrict=on,}model=virtio-net-pci,hostfwd=tcp:127.0.0.1:${RLD_PORT:-45222}-:22,ipv6=off" \
+ -device virtio-rng-pci -device virtio-serial-pci \
+ -chardev socket,id=notify,path="$r/notify.sock",reconnect-ms=1500 \
+ -device virtserialport,chardev=notify,name=dev.rld.notify \
+ -chardev socket,id=home,path="$r/fs/home.sock" -device vhost-user-fs-pci,chardev=home,tag=sfhome \
+ -vga none -device virtio-vga,max_outputs=1,xres=1920,yres=1080 -display none \
+ -spice unix=on,addr="$r/spice.sock",disable-ticketing=on,disable-copy-paste=on,disable-agent-file-xfer=on \
+ -chardev spicevmc,id=vdagent,name=vdagent -device virtserialport,chardev=vdagent,name=com.redhat.spice.0 \
+ -device qemu-xhci -device usb-tablet -audiodev spice,id=audio \
+ -device ich9-intel-hda -device hda-output,audiodev=audio

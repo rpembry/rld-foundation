@@ -1,0 +1,27 @@
+#!/bin/bash
+set -euo pipefail
+dir="$(dirname "$(realpath "$0")")"
+case "${1:-open}" in
+  open|window)
+    systemctl --user start rld-vm.service
+    for _ in {1..60}; do
+      if [[ -S $XDG_RUNTIME_DIR/rld/qmp.sock && -S $XDG_RUNTIME_DIR/rld/spice.sock ]] && systemctl --user is-active --quiet rld-vm.service; then
+        sleep .35
+        exec "$dir/viewer" "--${1:-open}"
+      fi
+      sleep .25
+    done
+    echo "Display unavailable. Run rld status." >&2
+    exit 1;;
+  start) systemctl --user start rld-vm.service;;
+  leave) gapplication action dev.rld.Viewer leave;;
+  status)
+    systemctl --user --no-pager status rld-vm rld-home rld-notify --lines=0 || true
+    "$dir/ssh" 'hostname; cat /etc/fedora-release; getenforce; findmnt -T /mnt/host -o TARGET,SOURCE,FSTYPE,OPTIONS; systemctl is-active graphical.target; rld-owner gnome-extensions info notices@rld.local | tail -2';;
+  shell) exec "$dir/ssh" -t 'runuser -l "$(id -nu 1000)"';;
+  admin) shift; exec "$dir/ssh" "$@";;
+  password) [[ -t 1 && -t 0 ]] || exit 1; cat "$HOME/.local/share/rld/keys/login";;
+  stop) "$dir/ssh" systemctl poweroff;;
+  queue) shift; exec /usr/bin/python3 -IB "$dir/../notify/notify.py" status "$@";;
+  *) echo 'Usage: rld [open|window|start|leave|status|shell|admin|password|stop|queue]'; exit 2;;
+esac

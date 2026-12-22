@@ -1,0 +1,96 @@
+#!/usr/bin/python3 -I
+"""Single-display SPICE client for the private Fedora VM."""
+import os, sys, gi
+gi.require_version('Gtk','3.0')
+gi.require_version('Gdk','3.0')
+gi.require_version('SpiceClientGtk','3.0')
+gi.require_version('SpiceClientGLib','2.0')
+from gi.repository import Gdk, Gio, GLib, GObject, Gtk, SpiceClientGLib as Spice, SpiceClientGtk as SpiceGtk
+
+class Viewer(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id="dev.rld.Viewer",flags=Gio.ApplicationFlags.FLAGS_NONE)
+        self.window=None
+        self.screen_number=None
+        self.opened=False
+        leave=Gio.SimpleAction.new("leave",None)
+        leave.connect("activate",lambda *_:self.quit())
+        self.add_action(leave)
+    def do_activate(self):
+        if self.window:
+            self.window.present()
+            return
+        self.session=Spice.Session.new()
+        self.session.set_property('unix-path',os.path.join(os.environ["XDG_RUNTIME_DIR"],'rld/spice.sock'))
+        self.session.set_property('enable-usbredir',False)
+        self.session.set_property('enable-audio',True)
+        self.gtk=SpiceGtk.GtkSession.get(self.session)
+        self.gtk.set_property("auto-clipboard",False)
+        self.gtk.set_property("auto-usbredir",False)
+        self.window=Gtk.ApplicationWindow(application=self,title="RLD Workstation — Fedora 45")
+        self.window.set_default_size(1180,720)
+        self.window.set_icon_name("computer-symbolic")
+        self.display=SpiceGtk.Display.new(self.session,0)
+        self.display.set_property('resize-guest',False)
+        self.display.set_property('scaling',True)
+        # This is a local Unix socket. Forward press and release without coalescing.
+        self.display.set_property('keypress-delay',0)
+        self.display.set_property('grab-keyboard',True)
+        self.display.set_property('grab-mouse',True)
+        self.display.set_grab_keys(SpiceGtk.GrabSequence.new([Gdk.KEY_Control_L,Gdk.KEY_Alt_L]))
+        self.window.add(self.display)
+        self.window.connect('key-press-event', self.key)
+        self.window.connect('destroy',lambda *_:self.quit())
+        GObject.Object.connect(self.session,"channel-new",self.new_channel)
+        gdk=self.window.get_display()
+        primary=gdk.get_primary_monitor()
+        monitors=[gdk.get_monitor(n) for n in range(gdk.get_n_monitors())]
+        for i,m in enumerate(monitors):
+            rect=m.get_geometry()
+            print("Monitor",i,m.get_model(),rect.x,rect.y,rect.width,rect.height,flush=True)
+            if len(monitors)>1 and m!=primary and (rect.width,rect.height)==(1920,1080):
+                self.screen_number=i
+        if self.screen_number is not None and "--window" not in sys.argv:
+            self.full()
+        if not self.session.connect():
+            raise RuntimeError('Unable to open private VM display')
+        self.window.show_all()
+        self.display.grab_focus()
+        GLib.timeout_add_seconds(5,self.check)
+    def full(self):
+        if self.screen_number is None:
+            self.window.fullscreen()
+        else:
+            self.window.fullscreen_on_monitor(self.window.get_screen(),self.screen_number)
+    def key(self,w,e):
+        if (e.state & Gdk.ModifierType.CONTROL_MASK and e.state & Gdk.ModifierType.MOD1_MASK):
+            if e.keyval==Gdk.KEY_g:
+                self.display.keyboard_ungrab()
+                self.display.mouse_ungrab()
+                self.quit()
+                return True
+            if e.keyval==Gdk.KEY_f:
+                if w.get_window().get_state() & Gdk.WindowState.FULLSCREEN:
+                    w.unfullscreen()
+                else: self.full()
+                return True
+        return False
+    def check(self):
+        if not self.opened: self.quit()
+        else:
+            win=self.window.get_window()
+            m=self.window.get_display().get_monitor_at_window(win)
+            print("Viewer",m.get_model(),win.get_width(),win.get_height(),"fullscreen",bool(win.get_state() & Gdk.WindowState.FULLSCREEN),flush=True)
+        return False
+    def new_channel(self,session,channel):
+        if isinstance(channel,Spice.MainChannel):
+            GObject.Object.connect(channel,"channel-event",self.state)
+    def state(self,channel,event):
+        print("SPICE",event.value_nick,flush=True)
+        if event==Spice.ChannelEvent.OPENED:
+            self.opened=True
+        elif event not in (Spice.ChannelEvent.SWITCHING,Spice.ChannelEvent.NONE):
+            self.quit()
+
+app=Viewer()
+sys.exit(app.run([sys.argv[0]]))

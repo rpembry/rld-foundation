@@ -1,0 +1,27 @@
+#!/bin/bash
+# Source checks only. Do not log into a guest, launch services or send messages.
+set -euo pipefail
+cd "$(dirname "$(realpath "$0")")"
+umask 077
+scratch=$(mktemp -d "$PWD/.check.XXXXXX")
+trap 'rm -rf -- "$scratch"' EXIT
+export TMPDIR=$scratch RLD_TEST_TMPDIR=$scratch GNUPGHOME=$scratch
+export HOME=$scratch
+key=/usr/share/distribution-gpg-keys/fedora/RPM-GPG-KEY-fedora-45-primary
+gpg --batch --dearmor --output "$scratch/fedora45.gpg" "$key"
+gpgv --keyring "$scratch/fedora45.gpg" --status-fd=1 media/Fedora-Workstation-45-1.4-x86_64-CHECKSUM |
+    grep -F 'VALIDSIG 4F50A6114CD5C6976A7F1179655A4B02F577861E '
+for script in build create install-host provision verify-rebuild host/{export,ssh,start,stop,rld} guest/{render-install,setup,as-owner,check,boot-fix,welcome} lib/install.sh desktop/install.sh; do
+    bash -n "$script"
+done
+RLD_USER=test_owner RLD_TIMEZONE=Europe/Paris guest/render-install > "$scratch/seed"
+bash -n "$scratch/seed"
+grep -qx 'AutomaticLogin=test_owner' "$scratch/seed"
+grep -qx 'ln -sfn /usr/share/zoneinfo/Europe/Paris /etc/localtime' "$scratch/seed"
+if grep -q '__RLD_' "$scratch/seed"; then exit 1; fi
+if RLD_USER='bad/name' guest/render-install >/dev/null 2>&1; then exit 1; fi
+if RLD_TIMEZONE=../bad guest/render-install >/dev/null 2>&1; then exit 1; fi
+python3 -IB notify/test_notify.py
+python3 -IB lib/tests/test_runner.py
+python3 -IB desktop/test.py
+echo 'Offline checks passed.'

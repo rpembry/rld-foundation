@@ -1,0 +1,26 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+runtime=$XDG_RUNTIME_DIR/rld/fs
+mkdir -p "$runtime"
+# The unprivileged process only sees selected directories through read-only bind mounts.
+# UID 0 in this user namespace maps only to the invoking, unprivileged host user.
+args=(--unshare-user --cap-add CAP_SETPCAP --uid 0 --gid 0 --unshare-pid --unshare-net --unshare-ipc --die-with-parent
+      --ro-bind /usr /usr --symlink usr/lib64 /lib64 --symlink usr/lib /lib --symlink usr/bin /bin
+      --proc /proc --dev /dev --bind "$runtime" /channel --tmpfs /view)
+while IFS= read -r name || [[ -n $name ]]; do
+  [[ -n $name && $name != '#'* ]] || continue
+  [[ $name =~ ^[a-zA-Z0-9_-]+$ ]] || exit 1
+  d="$HOME/$name"
+  [[ -d $d && ! -L $d ]] || continue
+  if awk -v p="$d" '$5==p || index($5,p"/")==1 {seen=1} END{exit !seen}' /proc/self/mountinfo; then
+    echo "Skipping $name with a nested or external mount" >&2; continue
+  fi
+  args+=(--ro-bind "$d" "/view/$name")
+done < "$(dirname "$0")/home.folders"
+exec bwrap "${args[@]}" --remount-ro /view --clearenv --setenv PATH /usr/bin /usr/libexec/virtiofsd \
+ --socket-path=/channel/home.sock --shared-dir=/view --sandbox=none --readonly --rlimit-nofile=0 \
+ --inode-file-handles=never --posix-acl=never \
+ --modcaps=-chown:-dac_override:-fowner:-fsetid:-setgid:-setuid:-mknod:-setfcap:-dac_read_search:-sys_chroot:-setpcap \
+ --translate-uid=squash-guest:0:0:4294967295 --translate-gid=squash-guest:0:0:4294967295 \
+ --translate-uid=host:0:1000:1 --translate-gid=host:0:1000:1

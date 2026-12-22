@@ -1,0 +1,22 @@
+#!/bin/bash
+# Run once as the logged-in desktop owner.
+set -euo pipefail
+if [[ -n ${1:-} ]]; then set -- "$(realpath "$1")"; fi
+cd "$(dirname "$(realpath "$0")")"
+[[ $PWD =~ ^/[A-Za-z0-9_./-]+$ ]] || { echo 'Use a simple checkout path.' >&2; exit 1; }
+[[ -z ${RLD_DATA:-} && -z ${RLD_PORT:-} ]] || { echo 'Use build and verify-rebuild for a separate test.'; exit 1; }
+./build "$@"
+./install-host
+systemctl --user start rld-vm.service
+for _ in {1..75}; do
+  if host/ssh 'test "$(hostname)" = rld-f45' 2>/dev/null; then break; fi
+  sleep 3
+done
+./provision
+for _ in {1..40}; do
+  if host/ssh 'rld-owner gnome-extensions info notices@rld.local 2>/dev/null | grep -q ACTIVE'; then break; fi
+  sleep 2
+done
+host/ssh 'rld-owner rld-script build'
+host/ssh 'bash /opt/rld/guest/check && bash /opt/rld/guest/welcome'
+echo "Select RLD Workstation in Applications, or run rld."

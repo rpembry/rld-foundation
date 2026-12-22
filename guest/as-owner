@@ -1,0 +1,4 @@
+#!/bin/bash
+set -eu
+owner=$(id -nu 1000)
+exec runuser -u "$owner" -- env HOME="/home/$owner" USER="$owner" LOGNAME="$owner" XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus PATH=/usr/local/bin:/usr/bin:/bin bash -c 'cd "$HOME"; exec "$@"' _ "$@"

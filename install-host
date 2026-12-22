@@ -1,0 +1,75 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+cd "$(dirname "$(realpath "$0")")"
+src=$PWD
+[[ $src =~ ^/[A-Za-z0-9_./-]+$ ]]
+[[ -z ${1:-} || $1 == --dry-run ]]
+[[ $(id -u) == 1000 ]]
+launcher=$HOME/.local/bin/rld
+if [[ -e $launcher || -L $launcher ]] && [[ ! -L $launcher || $(realpath -m "$launcher") != "$src/host/rld" ]]; then
+  echo 'A different rld launcher already exists. No services were changed.' >&2
+  exit 1
+fi
+units=$HOME/.config/systemd/user
+mkdir -p "$units" "$HOME/.local/bin" "$HOME/.local/share/applications" "$XDG_RUNTIME_DIR/rld"
+cat > "$units/rld-notify.service" <<UNIT
+[Unit]
+Description=RLD Workstation • Private Pushover queue
+[Service]
+UMask=0077
+ExecStart=/usr/bin/python3 -IB $src/notify/notify.py serve ${1:-}
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+[Install]
+WantedBy=default.target
+UNIT
+cat > "$units/rld-home.service" <<UNIT
+[Unit]
+Description=Host read-only home view for Fedora VM
+PartOf=rld-vm.service
+StopWhenUnneeded=yes
+[Service]
+UMask=0077
+ExecStart=$src/host/export
+NoNewPrivileges=true
+UNIT
+cat > "$units/rld-vm.service" <<UNIT
+[Unit]
+Description=RLD Workstation • Fedora 45
+Requires=rld-home.service
+Wants=rld-notify.service
+After=rld-home.service rld-notify.service
+[Service]
+UMask=0077
+ExecStart=$src/host/start
+ExecStop=$src/host/stop
+TimeoutStopSec=150
+NoNewPrivileges=true
+UNIT
+systemctl --user daemon-reload
+systemd-analyze --user verify "$units"/rld-{notify,home,vm}.service
+systemctl --user restart rld-notify.service
+ln -sfn "$src/host/rld" "$HOME/.local/bin/rld"
+cat > "$HOME/.local/share/applications/dev.rld.Viewer.desktop" <<DESKTOP
+[Desktop Entry]
+Name=RLD Workstation
+Type=Application
+Comment=Open the Fedora 45 workstation on the second display
+Icon=computer
+Exec=$src/host/rld open
+Terminal=false
+Categories=System;Emulator;
+Actions=Window;Leave;
+
+[Desktop Action Window]
+Name=Open in a window
+Exec=$src/host/rld window
+
+[Desktop Action Leave]
+Name=Return to Host
+Exec=$src/host/rld leave
+DESKTOP
+desktop-file-validate "$HOME/.local/share/applications/dev.rld.Viewer.desktop"
+if [[ -z ${1:-} ]]; then systemctl --user enable rld-notify.service; fi

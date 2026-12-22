@@ -1,0 +1,44 @@
+#!/bin/bash
+set -euo pipefail
+test "$(hostname)" = rld-f45
+owner=$(id -nu 1000)
+home="/home/$owner"
+test -d "$home"
+test "$(getenforce)" = Enforcing
+cd /opt/rld
+mountpoint -q /mnt/host || install -d -m 0555 /mnt/host
+if ! grep -q '^sfhome ' /etc/fstab; then
+ echo 'sfhome /mnt/host virtiofs ro,nosuid,nodev,noexec,nofail,x-systemd.mount-timeout=10s 0 0' >> /etc/fstab
+fi
+systemctl daemon-reload
+mountpoint -q /mnt/host || mount /mnt/host
+ln -sfnT /mnt/host "$home"/Host
+chown -h 1000:1000 "$home"/Host
+install -d -o 1000 -g 1000 -m700 "$home"/.config/{gtk-3.0,autostart} "$home"/.local/share/applications
+file="$home"/.config/gtk-3.0/bookmarks
+  if ! grep -qs '^file:///mnt/host ' "$file"; then echo 'file:///mnt/host Host Home (read-only)' >> "$file"; fi
+chown 1000:1000 "$file"
+for file in "$home"/.config/autostart/liveinst-setup.desktop "$home"/.local/share/applications/liveinst.desktop; do
+  printf '[Desktop Entry]\nType=Application\nHidden=true\n' > "$file"
+  chown 1000:1000 "$file"
+done
+chown 1000:1000 "$home"/.local "$home"/.local/share
+echo 'SUBSYSTEM=="virtio-ports", ATTR{name}=="dev.rld.notify", OWNER="1000", MODE="0600"' > /etc/udev/rules.d/80-rld.rules
+udevadm control --reload
+udevadm trigger --subsystem-match=virtio-ports --action=add
+udevadm settle
+install -Dm755 guest/rld-notify /usr/local/bin/rld-notify
+install -Dm755 guest/as-owner /usr/local/sbin/rld-owner
+bash lib/install.sh
+bash desktop/install.sh
+cat > /etc/dconf/db/local.d/72-rld-home <<'CONF'
+[org/gnome/settings-daemon/plugins/power]
+sleep-inactive-ac-type='nothing'
+[org/gnome/shell]
+favorite-apps=['org.gnome.Nautilus.desktop','org.gnome.Ptyxis.desktop','dev.rld.Notices.desktop','org.mozilla.firefox.desktop','org.gnome.Settings.desktop']
+welcome-dialog-last-shown-version='51.0'
+CONF
+dconf update
+restorecon -RF /opt/rld /usr/local/bin /usr/local/sbin "$home" /etc/dconf /etc/udev/rules.d /usr/share/gnome-shell/extensions/notices@rld.local /usr/share/applications/dev.rld.Notices.desktop
+systemctl set-default graphical.target
+systemctl start graphical.target

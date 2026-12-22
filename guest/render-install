@@ -1,0 +1,14 @@
+#!/bin/bash
+# Emit the guest installer for inclusion in the installation seed.
+set -euo pipefail
+owner=${RLD_USER:-$(id -un)}
+zone=${RLD_TIMEZONE:-UTC}
+if [[ ! $owner =~ ^[a-z_][a-z0-9_-]{0,30}$ || $owner == root ]]; then
+    echo 'Choose a short lowercase RLD_USER without punctuation except _ and -.' >&2
+    exit 2
+fi
+if [[ ! $zone =~ ^[a-zA-Z0-9_+-]+(/[a-zA-Z0-9_+-]+)*$ || ! -f /usr/share/zoneinfo/$zone ]]; then
+    echo 'RLD_TIMEZONE must be a known time zone such as UTC or Europe/Paris.' >&2
+    exit 2
+fi
+sed -e "s|__RLD_USER__|$owner|g" -e "s|__RLD_TIMEZONE__|$zone|g" "$(dirname "$(realpath "$0")")/install"

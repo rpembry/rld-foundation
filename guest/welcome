@@ -1,0 +1,13 @@
+#!/bin/bash
+# First-run notes are local to the guest. No automatic phone messages.
+set -euo pipefail
+if rld-owner rld-notices list --view all --search "Welcome to Fedora 45" --json | grep -q 'Welcome to Fedora 45'; then exit 0; fi
+rld-owner rld-notices add --source 'Scripts' --title 'Try your first job' <<'TEXT'
+In Terminal, run rld-script run demo and then rld-script history demo. The counter survives restarts. Find the examples in /opt/rld/lib/examples.
+TEXT
+rld-owner rld-notices add --source 'Notifications' --title 'Your inbox stays here' <<'TEXT'
+Search or archive notifications here. Explicit Pushover requests wait on the host until delivery is configured. Ordinary requests respect quiet hours.
+TEXT
+rld-owner rld-notices add --source 'Host' --title 'Welcome to Fedora 45' <<'TEXT'
+Open Host Home in Files to read your host folders. Save changes in the guest home. Press left Ctrl + Alt to release input, or Ctrl + Alt + G to leave. You can also run rld leave on the host.
+TEXT
